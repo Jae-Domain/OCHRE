@@ -30,7 +30,7 @@ UA_VALUES = {40: 2.638889,
 setpoint_default = 48.9 #Assumed 120 degree setpoint
 #setpoint_default = 51.67 #125
 # setpoint_default = 60 #140
-deadband_default = 5.56 #8.17 # in C
+deadband_default = 8.17 # in C
 max_setpoint = 60
 min_setpoint = 49
 water_nodes = 12
@@ -56,7 +56,7 @@ for site_number in sites: #runs simulations for specified site number
 
     #Data values
     #temperature input values
-    temp_data = pd.read_csv(f'ochre\\defaults\\Input Files\\cleaned_focus_7.csv')
+    temp_data = pd.read_csv(f'ochre\\defaults\\Input Files\\Slipstream_Flow\\cleaned_focus_7.csv')
 
     # %m = Month, %d = Day, %Y = 4-digit Year, %H = Hour, %M = Minute
     start_time = temp_data['datetime'].values[0]  # first row of the datetime column
