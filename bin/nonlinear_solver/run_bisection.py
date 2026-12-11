@@ -27,6 +27,7 @@ import time
 #Global Parameters 
 TANK_VOLUME = 151 #40g
 MONTH_MIN = 20160*2
+DAY_MIN = 1440
 
 # Define equipment and simulation parameters
 SETPOINT_DEFAULT = 51.5  # in C #alternate b/w 60 and 49
@@ -37,76 +38,86 @@ MIN_SETPOINT = 49  # minimum setpoint - 40.6, 44.5, and 49
 
 BISECTION_TEMP = 49
 
-
-def get_rolling_max(data, current_date, horizon = 2, backlog = 28):# needs to receive previous two weeks of flow data, data should contain previous flow
-     # Select current 2-week slice
+def predict_zero_draw(data, current_date, horizon=2, backlog=14):
     day_minutes = 60 * 24
-    hour = current_date.hour
-    minute = current_date.minute
-    is_weekend = current_date.weekday() >= 5 #if is weekend
+    is_weekend = current_date.weekday() >= 5
+    flow_threshold = 3 #3 L/ 1 gallon
 
-    two_weeks = data[:day_minutes * backlog] #Determines how many days back to use for data
-    two_weeks.columns = ["readTime", "Flow"]
-    two_weeks["readTime"] = pd.to_datetime(two_weeks["readTime"])
-    two_weeks['hour'] = two_weeks['readTime'].dt.hour
-    two_weeks["is_weekend"] = two_weeks["readTime"].dt.weekday >= 5 #check if weekend
-    two_weeks = two_weeks.groupby(['hour', 'is_weekend'])['Flow'].max().reset_index()
+    hist = data.iloc[:day_minutes * backlog].copy()
+    hist.columns = ["readTime", "Flow"]
+    hist["readTime"] = pd.to_datetime(hist["readTime"])
+    hist["minute_of_day"] = hist["readTime"].dt.hour * 60 + hist["readTime"].dt.minute
+    hist["is_weekend"] = hist["readTime"].dt.weekday >= 5
+    hist["has_draw"] = hist["Flow"] > flow_threshold
 
-    predicted_flow = []
-    h_offset = 0
-    for i in range(horizon * 60):  # per-minute intervals in number of hours
-            total_minutes = minute + i
-            h_offset = total_minutes // 60
-            current_hour = (hour + h_offset) % 24
+    # Max flow per minute-of-day (do NOT divide by 60 if Flow is already L/min)
+    draw_prob = (
+        hist[hist["is_weekend"] == is_weekend] #get correct days
+        .groupby("minute_of_day")["has_draw"] #in correct time, has draw
+        .mean()
+        .reindex(range(day_minutes), fill_value=0)  # Fill missing minutes with 0 probability
+    )
 
-            flow = two_weeks.loc[
-                (two_weeks['hour'] == current_hour) &
-                (two_weeks['is_weekend'] == is_weekend),
-                'Flow'
-            ]
+    horizon_prob = draw_prob[0:horizon*60]
+    prob_sum = horizon_prob.sum()
+    if prob_sum <= 1.0:
+        return 49
+    elif prob_sum <= 1.2:
+        # If no draws are predicted, return a setpoint of 49 C
+        return 54.5
+    if prob_sum >= 1.3:
+        return 60  # If draws are predicted, return a setpoint of 60 C
 
-            if not flow.empty:
-                predicted_flow.append(flow.iloc[0] / 60)  # convert hourly flow to per-minute
-            else:
-                predicted_flow.append(0)  # or np.nan
+def get_rolling_max(data, current_date, horizon = 2, backlog = 14):# needs to receive previous two weeks of flow data, data should contain previous flow
+    day_minutes = 60 * 24
+    is_weekend = current_date.weekday() >= 5
 
+    hist = data.iloc[:day_minutes * backlog].copy()
+    hist.columns = ["readTime", "Flow"]
+    hist["readTime"] = pd.to_datetime(hist["readTime"])
+    hist["minute_of_day"] = hist["readTime"].dt.hour * 60 + hist["readTime"].dt.minute
+    hist["is_weekend"] = hist["readTime"].dt.weekday >= 5
+
+    # Max flow per minute-of-day (do NOT divide by 60 if Flow is already L/min)
+    profile = (
+        hist[hist["is_weekend"] == is_weekend]
+        .groupby("minute_of_day")["Flow"]
+        .max()
+    )
+
+    start_mod = current_date.hour * 60 + current_date.minute
+    predicted_flow = [
+        float(profile.get((start_mod + i) % day_minutes, 0.0))
+        for i in range(horizon * 60)
+    ]
     return predicted_flow
     
-def get_rolling_flow_avg(data, current_date, horizon = 2, backlog = 14):# needs to receive previous two weeks of flow data, data should contain previous flow
-    # Select current 2-week slice
+def get_rolling_flow_avg(data, current_date, horizon=2, backlog=14):
     day_minutes = 60 * 24
-    hour = current_date.hour
-    minute = current_date.minute
-    is_weekend = current_date.weekday() >= 5 #if is weekend
+    is_weekend = current_date.weekday() >= 5
 
-    two_weeks = data[:day_minutes * backlog] #Determines how many days back to use for data
-    two_weeks.columns = ["readTime", "Flow"]
-    two_weeks["readTime"] = pd.to_datetime(two_weeks["readTime"])
-    two_weeks['hour'] = two_weeks['readTime'].dt.hour
-    two_weeks["is_weekend"] = two_weeks["readTime"].dt.weekday >= 5 #check if weekend
-    two_weeks = two_weeks.groupby(['hour', 'is_weekend'])['Flow'].mean().reset_index()
+    hist = data.iloc[:day_minutes * backlog].copy()
+    hist.columns = ["readTime", "Flow"]
+    hist["readTime"] = pd.to_datetime(hist["readTime"])
+    hist["minute_of_day"] = hist["readTime"].dt.hour * 60 + hist["readTime"].dt.minute
+    hist["is_weekend"] = hist["readTime"].dt.weekday >= 5
 
-    predicted_flow = []
-    h_offset = 0
-    for i in range(horizon * 60):  # per-minute intervals in number of hours
-            total_minutes = minute + i
-            h_offset = total_minutes // 60
-            current_hour = (hour + h_offset) % 24
+    # Mean flow per minute-of-day (no / 60 division)
+    profile = (
+        hist[hist["is_weekend"] == is_weekend]
+        .groupby("minute_of_day")["Flow"]
+        .mean()
+    )
 
-            flow = two_weeks.loc[
-                (two_weeks['hour'] == current_hour) &
-                (two_weeks['is_weekend'] == is_weekend),
-                'Flow'
-            ]
+    start_mod = current_date.hour * 60 + current_date.minute
+    predicted_flow = [
+        float(profile.get((start_mod + i) % day_minutes, 0.0))
+        for i in range(horizon * 60)
+    ]
 
-            if not flow.empty:
-                predicted_flow.append(flow.iloc[0] / 60)  # convert hourly flow to per-minute
-            else:
-                predicted_flow.append(0)  # or np.nan
+    scaled_flow = predicted_flow * 10
 
     return predicted_flow
-
-
 
 #n node prediction simulation
 def predict_two_node(setpoint, temp_states, temp_amb, temp_mains, draw, duration = 135, tank_volume = TANK_VOLUME, nodes=2, low_power = True, wetbulb = 15, ambient = 20, mains = 7):
@@ -312,7 +323,7 @@ def solve_nonlinear(current_setpoint, T1, T2, Tamb, Tmains, d):
     )
     return optimized_setpoints
 
-def bisection_control(temp_states, setpoint_initial, ambient, mains, draw, horizon = 2, sim_nodes=2, n_iter = 5, low_power = False): #performs 5 bisection control iterations
+def bisection_control(temp_states, setpoint_initial, ambient, mains, draw, draw_deficit = 0, horizon = 2, sim_nodes=2, n_iter = 5, low_power = False): #performs 5 bisection control iterations
     min_temp = MIN_SETPOINT
     max_temp = MAX_SETPOINT
 
@@ -321,36 +332,48 @@ def bisection_control(temp_states, setpoint_initial, ambient, mains, draw, horiz
     lower_bound = min_temp
 
     setpoint = setpoint_initial
+    setpoint = 49
     draw_len = horizon * 60 #Expected draw values over minutes
     if len(draw) < (draw_len):
         draw = np.append(draw, [0] * (draw_len - len(draw))) #if insufficient draw value, fill rest with zeroes
-    for iteration in range(n_iter):
+
+    #Account for whether we're missing draws normally accounted for
+    if draw_deficit > 0:
+        if draw_deficit > 10:
+            return 60
+
+    #Compare to just selecting max setpoint by default unless there is no predicted draw
+    for iteration in range(n_iter):            
         t1, t2, t_out = predict_two_node(setpoint, temp_states, ambient, mains, draw, nodes = sim_nodes, duration = draw_len,  low_power = low_power) #returns outlet temperature
         if (t_out < BISECTION_TEMP).any(): #If any output temperatures fall below 49C, increase setpoint      
+            #Testing setpoint comparison
+            #return 60
             lower_bound = setpoint #setpoint must be above current setpoint
             setpoint = setpoint + (upper_bound - setpoint)/2 #move halfway to upper bound
             if setpoint > max_temp - 0.5:
                 setpoint = max_temp
                 return setpoint
         else: #setpoint is viable
+            #return 49
             if setpoint == MIN_SETPOINT:    
                 return setpoint
             upper_bound = setpoint
             setpoint = setpoint - (setpoint - lower_bound)/2
             if setpoint < min_temp + 0.5: #if setpoint is too close to min_temp, return min_temp
                 setpoint = min_temp
-    return upper_bound
+        
+    return upper_bound    
 
 
 #Methods : bisection, nonlinear, load_shift, setpoint
 def simulate_12_node(site_number, method = "bisection", setpoint_default = SETPOINT_DEFAULT, tank_volume = TANK_VOLUME, draw = "rolling", horizon = 2, backlog = 14, mpc_freq = 15, sim_nodes = 2, bisection_iter = 5, low_power = True, wetbulb = 15, ambient = 20, mains = 7):
     df = pd.read_csv(f"ochre\\defaults\\Input Files\\Ecotope_flow\\net_flow_{site_number}.csv", header=None)
-    first_line = df.iloc[MONTH_MIN, 0] #get start_time two weeks into dataset
+    first_line = df.iloc[backlog * DAY_MIN, 0] #get start_time from backlog into dataset
     start_time = dt.datetime.strptime(first_line.split(",")[0], "%Y-%m-%d %H:%M:%S") #parse start_time from first line of csv
     #start_time = dt.datetime.strptime(first_line.split(",")[0], "%m/%d/%Y %H:%M") #parse start_time from first line of csv
     
     simulation_days = len(df) // (24 * 60)  - 30 # Calculate the number of days based on the number of rows in the CSV file    
-    #simulation_days = 1
+    #simulation_days = 80 #for testing purposes, lower to 100 days
     
 
     equipment_args = {
@@ -379,7 +402,11 @@ def simulate_12_node(site_number, method = "bisection", setpoint_default = SETPO
 
     withdraw_rate = df.iloc[:, 1].to_numpy()  # Assuming the second column contains the flow data
     previous_rate = df.copy() #back up of last two weeks, holds rolling average
-    withdraw_rate = withdraw_rate[MONTH_MIN:MONTH_MIN + len(times)] #stagger by two weeks
+
+    history_deficit_threshold = 1 #1 hour of previous history tracked
+    actual_draw_history = withdraw_rate[(backlog * DAY_MIN) - (history_deficit_threshold * 60): backlog * DAY_MIN + len(times)]
+    withdraw_rate = withdraw_rate[backlog * DAY_MIN:backlog * DAY_MIN + len(times)] #stagger by backlog
+    
     perfect_draws = withdraw_rate.copy()
 
 
@@ -416,6 +443,9 @@ def simulate_12_node(site_number, method = "bisection", setpoint_default = SETPO
     # =======================================================
 
     draw_len = horizon * 60 #PREDICITON HORIZON 
+    draw_deficit = -5
+    predicted_draw_history = [] #Predicted draws from past hou r
+
 
     for t in hpwh.sim_times:
         # Change setpoint based on hour of day
@@ -437,19 +467,37 @@ def simulate_12_node(site_number, method = "bisection", setpoint_default = SETPO
                     predict_draws = get_rolling_max(previous_rate, t, horizon = horizon, backlog = backlog)
                 elif draw == "perfect": #every 15 minutes, we extract the first 15 elements  
                     predict_draws = perfect_draws[0:draw_len] #gets two hour horizon
-                    # then remove 15 values
-                    perfect_draws = perfect_draws[mpc_freq:]
+                    perfect_draws = perfect_draws[mpc_freq:] # then remove 15 values
+                #Update predicted draw array
+                if draw_deficit < 0:
+                    if draw_deficit == -5: #Initilization of predicted_draw_history
+                        predicted_draw_history = predict_draws[0:history_deficit_threshold*60] #updated predicted_draw_history
+                    draw_deficit += 1 #after one hour
+                else: #update predicted draw_history
+                    predicted_draw_history = predicted_draw_history[mpc_freq:] #shift forward based on mpc_freq
+                    predicted_draw_history.extend(predict_draws[0:mpc_freq])
                 if method == "nonlinear":
                     setpoints_predict = solve_nonlinear(setpoint, hpwh.model.next_states[2], hpwh.model.next_states[9], ambient, mains, predict_draws) #get node temperatures from 3 and 10
                     setpoints_predict = setpoints_predict.tolist()
                     print(setpoints_predict)               
                     #update immediate setpoint to first value of predicted setpoints
                     setpoint = setpoints_predict.pop(0)
+                elif draw == "zero_draw":
+                    setpoint = predict_zero_draw(previous_rate, t, horizon = horizon, backlog = backlog) 
 
-                elif method == "bisection":                    
-                    setpoint = bisection_control(hpwh.model.next_states, setpoint, ambient, mains, predict_draws, sim_nodes=sim_nodes, horizon = horizon, n_iter = bisection_iter, low_power = low_power) #get node temperatures from 3 and 10
-
+                elif method == "bisection" or method == "rbc":                    
+                    
+                    setpoint = bisection_control(hpwh.model.next_states, setpoint, ambient, mains, predict_draws, draw_deficit = draw_deficit, sim_nodes=sim_nodes, horizon = horizon, n_iter = bisection_iter, low_power = low_power ) #get node temperatures from 3 and 10                
+                    
                 previous_rate = previous_rate[mpc_freq:]#[60 * mpc_freq:] #shuffle previous rate by mpc_freq minutes
+                if draw_deficit >= 0: #after predicted_draw_history is fully iniltialized
+                    draw_history = actual_draw_history[0:int(history_deficit_threshold * 60)]                 
+                    draw_deficit = max(0.0, sum(predicted_draw_history) - draw_history.sum()) #actual history
+                    actual_draw_history = actual_draw_history[mpc_freq:]
+
+                
+                
+
 
 
             
@@ -537,16 +585,20 @@ sites = [90030,
 ]
 
 sites_g = {
-    60:  [90159, 22096, 13438, 11531, 23744, 11289, 13265, 23666, 90028, 90050, 90135, 90015, 90030 ],
-    80: [22897, 90023, 90051,  90131, 90034],
+    60:  [90159, 22096, 13438, 11531, 23744, 11289],#, 13265, 23666, 90028, 90050, 90135, 90015, 90030 ],
+    #80: [22897, 90023, 90051,  90131, 90034],
     50: [99148, 99162, 99103, 99092, 99084] 
 }
 
-# sites_g = {
-#     #40: ['sample']
-#     60:  [10441],
-#     80: [90069, 90130, 99094, 21578],
-# }
+sites_g = {
+     #40: ['sample']
+     #50: [99148],
+     60:  [10441]#, 23744, 13438],
+     #80: [90069, 90130, 99094, 21578],
+
+}
+
+
 for gallon_size in sites_g:
     sites = sites_g[gallon_size]
     for site_number in sites:
@@ -558,29 +610,19 @@ for gallon_size in sites_g:
         
 
         import time
+        #run with rule based control
+        #simulate_12_node(site_number, method = "bisection", draw="rolling", sim_nodes=2, low_power = True, horizon = 3, backlog = 14, mpc_freq = 15)
+        
 
-        #Compare 2 and 12 node simulations
-        #simulate_12_node(site_number, method = "bisection", draw="perfect", sim_nodes=2, low_power = True, horizon = 13, mpc_freq = 5)
-        #simulate_12_node(site_number, method = "bisection", draw="perfect", sim_nodes=2, low_power = True, horizon = 2, mpc_freq = 15)
-        #simulate_12_node(site_number, method = "bisection", draw="perfect", sim_nodes=12, low_power = True, horizon = 2, mpc_freq = 15)
-        #simulate_12_node(site_number, method = "constant", setpoint_default = 60, low_power = True, horizon = 3)
-
-        #DOE Experiments
+        #Justify selecting prediction horizon        
+        #simulate_12_node(site_number, method = "bisection", draw="rolling", sim_nodes=2, low_power = True, horizon = 3, backlog = 7, mpc_freq = 15)
+        simulate_12_node(site_number, method = "bisection", draw="rolling", sim_nodes=2, low_power = True, horizon = 3, backlog = 14, mpc_freq = 15)
+        #simulate_12_node(site_number, method = "constant", setpoint_default = 60, sim_nodes=2, low_power = True, horizon = 3, backlog = 14, mpc_freq = 15)
+        #simulate_12_node(site_number, method = "bisection", draw="rolling", sim_nodes=2, low_power = True, horizon = 3, backlog = 28, mpc_freq = 15)
+        
+        
         #abC
         #ABC
 
-        horizon = 13
         
-        simulate_12_node(site_number, method = "bisection", draw="max", sim_nodes=2, low_power = True, horizon = horizon, backlog = 21, mpc_freq = 15)
-        simulate_12_node(site_number, method = "bisection", draw="max", sim_nodes=2, low_power = True, horizon = horizon, backlog = 21, mpc_freq = 15)
-
-
-        #1-node
-        #simulate_12_node(site_number, method = "bisection", draw="perfect", sim_nodes=1, low_power = True, horizon = horizon)
-        #simulate_12_node(site_number, method = "bisection", draw="rolling", sim_nodes=1, low_power = True, horizon = horizon)
-
-        #Baselines
-        #simulate_12_node(site_number, "constant", setpoint_default = 60, low_power = True) #run at elevated setpoint        
-        #simulate_12_node(site_number, "constant", setpoint_default = 49, low_power = True) #run at elevated setpoint
-        # simulate_12_node(site_number, "load_shifting", low_power = True)
 
