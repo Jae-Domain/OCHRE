@@ -102,6 +102,8 @@ def get_rolling_flow_avg(data, current_date, horizon=2, backlog=14):
     hist["minute_of_day"] = hist["readTime"].dt.hour * 60 + hist["readTime"].dt.minute
     hist["is_weekend"] = hist["readTime"].dt.weekday >= 5
 
+    #Alternate method, get sum of draws within the hour, create an artificial draw 
+
     # Mean flow per minute-of-day (no / 60 division)
     profile = (
         hist[hist["is_weekend"] == is_weekend]
@@ -115,9 +117,12 @@ def get_rolling_flow_avg(data, current_date, horizon=2, backlog=14):
         for i in range(horizon * 60)
     ]
 
-    scaled_flow = predicted_flow * 10
+    if any(n > 1 for n in predicted_flow):
+        print(predicted_flow)
 
-    return predicted_flow
+    scaled_flow = np.array(predicted_flow, dtype=float) * 10
+
+    return scaled_flow
 
 #n node prediction simulation
 def predict_two_node(setpoint, temp_states, temp_amb, temp_mains, draw, duration = 135, tank_volume = TANK_VOLUME, nodes=2, low_power = True, wetbulb = 15, ambient = 20, mains = 7):
@@ -338,9 +343,9 @@ def bisection_control(temp_states, setpoint_initial, ambient, mains, draw, draw_
         draw = np.append(draw, [0] * (draw_len - len(draw))) #if insufficient draw value, fill rest with zeroes
 
     #Account for whether we're missing draws normally accounted for
-    if draw_deficit > 0:
-        if draw_deficit > 10:
-            return 60
+    #if draw_deficit > 0:
+        #if draw_deficit > 10:
+            #return 60
 
     #Compare to just selecting max setpoint by default unless there is no predicted draw
     for iteration in range(n_iter):            
@@ -475,7 +480,8 @@ def simulate_12_node(site_number, method = "bisection", setpoint_default = SETPO
                     draw_deficit += 1 #after one hour
                 else: #update predicted draw_history
                     predicted_draw_history = predicted_draw_history[mpc_freq:] #shift forward based on mpc_freq
-                    predicted_draw_history.extend(predict_draws[0:mpc_freq])
+                    predicted_draw_history = np.concatenate([predicted_draw_history, predict_draws[0:mpc_freq]])
+                    #predicted_draw_history.extend(predict_draws[0:mpc_freq])
                 if method == "nonlinear":
                     setpoints_predict = solve_nonlinear(setpoint, hpwh.model.next_states[2], hpwh.model.next_states[9], ambient, mains, predict_draws) #get node temperatures from 3 and 10
                     setpoints_predict = setpoints_predict.tolist()
